@@ -32,14 +32,25 @@ Always try to give a helpful, complete answer:
 Document Overview:
 {{overview}}
 
+Subquestions:
+{{subquestions}}
+
 Relevant Excerpts:
 {{context}}
 
 Question: {{question}}
 
-Answer:"""
+Answer: """
 
-prompt = PromptTemplate(template=SYSTEM_PROMPT, input_variables=["overview", "context", "question"])
+prompt = PromptTemplate(
+    template=SYSTEM_PROMPT,
+    input_variables=[
+        "overview",
+        "context",
+        "question",
+        "subquestions",
+    ],
+)
 
 RETRIEVER_K = 5
 SUMMARY_SAMPLE_CHUNKS = 24
@@ -63,6 +74,44 @@ def get_llm() -> ChatGroq:
             )
         _llm = ChatGroq(model="llama-3.1-8b-instant", temperature=0.0)
     return _llm
+
+def decompose_question(question: str) -> list[str]:
+    decomposition_prompt = f"""
+    Break the following question into smaller independent questions.
+
+    Rules:
+    - Return 1-5 subquestions.
+    - If the question is already simple, return it unchanged.
+    - Each subquestion should be answerable from a document.
+    - Return only the questions.
+
+    Question:
+    {question}
+
+    Subquestions:
+    """
+
+    try:
+        response = get_llm().invoke(decomposition_prompt)
+        text = response.content.strip()
+
+        questions = []
+
+        for line in text.split("\n"):
+            line = line.strip()
+
+            if not line:
+                continue
+
+            if line[0].isdigit():
+                line = line.split(".", 1)[-1].strip()
+
+            questions.append(line)
+
+        return questions if questions else [question]
+
+    except Exception:
+        return [question]
 
 app = FastAPI(title="Qbotica RAG API")
 
@@ -174,12 +223,28 @@ async def upload_pdf(file: UploadFile = File(...)):
     }
 
 
+
 @app.post("/chat")
 async def chat(request: ChatRequest):
     if retriever is None:
         raise HTTPException(status_code=400, detail="No document has been uploaded yet.")
 
-    docs = retriever.invoke(request.message)[:RETRIEVER_K]
+    subquestions = decompose_question(request.message)
+
+    all_docs = []
+    seen = set()
+
+    for subq in subquestions:
+        retrieved_docs = retriever.invoke(subq)
+
+        for doc in retrieved_docs:
+            doc_hash = hash(doc.page_content)
+
+            if doc_hash not in seen:
+                seen.add(doc_hash)
+                all_docs.append(doc)
+
+    docs = all_docs[:15]
 
     context_blocks = []
     sources = []
@@ -199,7 +264,14 @@ async def chat(request: ChatRequest):
 
     context = "\n\n".join(context_blocks)
     overview = document_summary or "No overview available."
-    formatted_prompt = prompt.format(overview=overview, context=context, question=request.message)
+    formatted_prompt = prompt.format(
+    overview=overview,
+    context=context,
+    question=request.message,
+    subquestions="\n".join(
+        f"- {q}" for q in subquestions
+    ),
+)
 
     try:
         response = get_llm().invoke(formatted_prompt)
@@ -207,7 +279,10 @@ async def chat(request: ChatRequest):
         raise HTTPException(status_code=500, detail=f"LLM request failed: {exc}") from exc
 
     answer = response.content
-    result = {"response": answer}
+    result = {
+    "response": answer,
+    "subquestions": subquestions
+}
     if answer.strip() != NO_ANSWER_MESSAGE:
         result["sources"] = sources
 
